@@ -3,6 +3,7 @@ import os
 import threading
 import time
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -22,27 +23,30 @@ BINANCE_COLS = [
     "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore",
 ]
 
+KLINES_ENDPOINTS = [
+    "https://data-api.binance.vision/api/v3/klines",
+    "https://api.binance.com/api/v3/klines",
+]
+
 
 def tg_api(method: str, payload: dict = None, files: dict = None):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     if files:
-        return requests.post(url, data=payload or {}, files=files, timeout=120)
+        return requests.post(url, data=payload or {}, files=files, timeout=180)
     return requests.post(url, json=payload or {}, timeout=30)
 
 
 def send_menu(chat_id: int | str, text: str = "📊 BTC Candle Exporter Menu:"):
     keyboard = {
         "inline_keyboard": [
-            [{"text": "📥 Last 30 Days ZIP (1m)", "callback_data": "export_30d"}],
+            [{"text": "📥 1 Month / Last 30 Days ZIP (1m)", "callback_data": "export_30d"}],
             [{"text": "📅 Full 2026 ZIP (1m)", "callback_data": "export_2026"}],
         ]
     }
     tg_api("sendMessage", {"chat_id": chat_id, "text": text, "reply_markup": keyboard})
 
 
-def fetch_month_vision(symbol: str, interval: str, year: int, month: int) -> pd.DataFrame:
-    ym = f"{year}-{month:02d}"
-    url = f"https://data.binance.vision/data/spot/monthly/klines/{symbol}/{interval}/{symbol}-{interval}-{ym}.zip"
+def fetch_vision_zip_df(url: str) -> pd.DataFrame:
     resp = requests.get(url, timeout=45)
     resp.raise_for_status()
     with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
@@ -54,32 +58,77 @@ def fetch_month_vision(symbol: str, interval: str, year: int, month: int) -> pd.
     return df
 
 
-def fetch_days_rest(symbol: str, interval: str, days: int) -> pd.DataFrame:
+def fetch_month_vision(symbol: str, interval: str, year: int, month: int) -> pd.DataFrame:
+    ym = f"{year}-{month:02d}"
+    url = f"https://data.binance.vision/data/spot/monthly/klines/{symbol}/{interval}/{symbol}-{interval}-{ym}.zip"
+    return fetch_vision_zip_df(url)
+
+
+def fetch_days_vision_fallback(symbol: str, interval: str, days: int) -> pd.DataFrame:
+    now_utc = datetime.now(timezone.utc).date()
+    frames = []
+    for d in range(days, 0, -1):
+        day_str = (now_utc - timedelta(days=d)).strftime("%Y-%m-%d")
+        url = f"https://data.binance.vision/data/spot/daily/klines/{symbol}/{interval}/{symbol}-{interval}-{day_str}.zip"
+        try:
+            frames.append(fetch_vision_zip_df(url))
+        except Exception:
+            continue
+    if not frames:
+        return pd.DataFrame(columns=BINANCE_COLS)
+    return pd.concat(frames, ignore_index=True)
+
+
+def fetch_klines_batch(params: dict) -> list:
+    last_err = None
+    for base in KLINES_ENDPOINTS:
+        try:
+            r = requests.get(base, params=params, timeout=25)
+            if r.status_code == 451:
+                last_err = RuntimeError(f"451 from {base}")
+                continue
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            last_err = e
+    raise last_err or RuntimeError("All klines endpoints failed.")
+
+
+def fetch_days_rest_or_vision(symbol: str, interval: str, days: int) -> pd.DataFrame:
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - days * 24 * 60 * 60 * 1000
     step_ms = 60_000 if interval == "1m" else 3_600_000
+
     rows = []
     cur = start_ms
+    rest_blocked = False
+
     while cur < end_ms:
-        r = requests.get(
-            "https://api.binance.com/api/v3/klines",
-            params={
+        try:
+            batch = fetch_klines_batch({
                 "symbol": symbol,
                 "interval": interval,
                 "startTime": cur,
                 "endTime": end_ms,
                 "limit": 1000,
-            },
-            timeout=25,
-        )
-        r.raise_for_status()
-        batch = r.json()
+            })
+        except Exception:
+            rest_blocked = True
+            break
+
         if not batch:
             break
         rows.extend(batch)
         cur = batch[-1][0] + step_ms
         time.sleep(0.05)
-    return pd.DataFrame(rows, columns=BINANCE_COLS) if rows else pd.DataFrame(columns=BINANCE_COLS)
+
+    if rows and not rest_blocked:
+        return pd.DataFrame(rows, columns=BINANCE_COLS)
+
+    vision_df = fetch_days_vision_fallback(symbol, interval, days)
+    if vision_df.empty:
+        raise RuntimeError("REST blocked (451) and Vision daily archives unavailable.")
+    return vision_df
 
 
 def build_and_send_zip(chat_id: int | str, mode: str, symbol="BTCUSDT", interval="1m"):
@@ -92,14 +141,14 @@ def build_and_send_zip(chat_id: int | str, mode: str, symbol="BTCUSDT", interval
                 try:
                     parts.append(fetch_month_vision(symbol, interval, 2026, m))
                 except Exception:
-                    pass
+                    continue
             if not parts:
-                raise RuntimeError("2026 monthly archive not available.")
+                raise RuntimeError("2026 monthly archive not available yet.")
             full_df = pd.concat(parts, ignore_index=True)
             label = "2026_full_year"
         else:
-            full_df = fetch_days_rest(symbol, interval, 30)
-            label = "last_30d"
+            full_df = fetch_days_rest_or_vision(symbol, interval, 30)
+            label = "1_month_30d"
 
         full_df["open_time"] = pd.to_numeric(full_df["open_time"], errors="coerce")
         full_df = full_df.dropna(subset=["open_time"]).drop_duplicates("open_time").sort_values("open_time")
@@ -118,11 +167,10 @@ def build_and_send_zip(chat_id: int | str, mode: str, symbol="BTCUSDT", interval
             zf.write(csv_path, arcname=csv_path.name)
 
         size_mb = zip_path.stat().st_size / (1024 * 1024)
-        # Telegram Bot API का document upload limit ~50 MB है
         if size_mb > 48:
             tg_api("sendMessage", {
                 "chat_id": chat_id,
-                "text": f"⚠️ फ़ाइल {size_mb:.1f} MB की बनी है (Telegram लिमिट के क़रीब)। 15m/1h या कम दिन चुनें।"
+                "text": f"⚠️ फ़ाइल {size_mb:.1f} MB की बनी है (Telegram लिमिट ~50 MB)। कम दिन या 15m/1h चुनें।"
             })
             return
 
@@ -133,7 +181,7 @@ def build_and_send_zip(chat_id: int | str, mode: str, symbol="BTCUSDT", interval
                 files={"document": (zip_path.name, fp, "application/zip")},
             )
         res.raise_for_status()
-        send_menu(chat_id, "और कुछ निकालना है?")
+        send_menu(chat_id, "1 महीने की फ़ाइल आ गई। आगे क्या निकालना है?")
     except Exception as e:
         tg_api("sendMessage", {"chat_id": chat_id, "text": f"❌ Export failed: {e}"})
 
@@ -168,7 +216,7 @@ def webhook():
         cq_id = cq["id"]
         chat_id = cq["message"]["chat"]["id"]
         data = cq.get("data", "")
-        tg_api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Job started..."})
+        tg_api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "Export started..."})
         threading.Thread(target=build_and_send_zip, args=(chat_id, data), daemon=True).start()
 
     return jsonify({"ok": True})
